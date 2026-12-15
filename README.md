@@ -95,7 +95,7 @@ Use the **Settings** tab, or `/etc/config/linequality`:
 | `speedtest_concurrent` | `3` | Parallel connections |
 | `speedtest_server` | *(auto)* | LibreSpeed server id (`librespeed-cli --list`) |
 | `plan_down`, `plan_up` | *(empty)* | Contracted speed in Mbit/s, used for the % of plan and the report |
-| `loss_threshold` | `5` | Packet loss % over 60 s that records a degraded-line event |
+| `loss_threshold` | `5` | Packet loss % over 60 s, on every reference target, that records a degraded-line event |
 | `interface6` | `<interface>6` | Interface holding the delegated IPv6 prefix |
 | `dns_enabled` | `1` | Measure DNS response time |
 | `dns_server` | `127.0.0.1` | Resolver to measure |

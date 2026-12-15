@@ -8,7 +8,7 @@ import * as uloop from 'uloop';
 import * as ubus from 'ubus';
 import * as uci from 'uci';
 
-const VERSION = '0.2.2';
+const VERSION = '0.2.3';
 const MIN_VALID_TIME = 1700000000;   // below this the clock is not synced yet
 const GAP_SECONDS = 120;             // grace before finalizing a period / reporting a monitor gap
 const BOOT_GRACE = 300;              // s of system uptime in which a WAN still down is the boot, not an outage
@@ -50,10 +50,11 @@ let targets = {};                    // label -> { last, prev, host }
 let run = { n: 0, times: [], gw: null };   // current run of probes lost on every reference target
 let traffic = { mono: null, prev: null, rx_bps: 0, tx_bps: 0, cpu_prev: null, cpu: null, crc_prev: null };
 let dns = { idx: 0, proc: null, mono: null, killed: false, watchdog: null, last_ms: null, ok_last: null };
+let wan_devs = [];                   // last known WAN device and the one under it (for the cause)
 let prefix6 = null;                  // current delegated IPv6 prefix
 let last_prefix = null;              // last non-null prefix, to detect changes
 let trace = { proc: null, out: null, ev: null, closing: false, watchdog: null, last_at: 0 };
-let loss = { win: [], low_since: null, max: 0, end: null };   // 60-s loss window of the reference targets
+let loss = { win: [], low_since: null, max: 0, end: null };   // 60-s loss window, per reference target
 let notes = { queue: [], proc: null, next_try: 0, last_sent: null, last_error: null, warned: false };
 let probe = { proc: null, timer: null };
 let spd = { running: false, started_at: null, trigger: null, proc: null, out: null, killed: false,
@@ -487,7 +488,8 @@ const I18N = {
 		causes: { peer_hangup: 'line hang-up (PPPoE)', peer_terminated: 'session terminated by the provider',
 		          echo_timeout: 'provider not answering (echo timeout)', local_restart: 'local restart of the connection',
 		          auth_failed: 'authentication failed', no_pado: 'no answer from the provider (PADO)',
-		          link_lost: 'physical link lost (fiber or cable)', other: 'other', none: 'unknown' },
+		          link_lost: 'physical link lost (fiber or cable)', system_update: 'system update (network restarted)',
+		          other: 'other', none: 'unknown' },
 		restored: 'Connection restored',
 		restored_msg: 'Connection restored after %s (%s–%s). Cause: %s. Gateway reachable during the outage: %s.',
 		monitor_gap: 'Monitoring gap',
@@ -507,7 +509,8 @@ const I18N = {
 		causes: { peer_hangup: 'caduta della linea (PPPoE)', peer_terminated: 'sessione terminata dal provider',
 		          echo_timeout: 'il provider non risponde (echo timeout)', local_restart: 'riavvio locale della connessione',
 		          auth_failed: 'autenticazione fallita', no_pado: 'nessuna risposta dal provider (PADO)',
-		          link_lost: 'collegamento fisico perso (fibra o cavo)', other: 'altra', none: 'sconosciuta' },
+		          link_lost: 'collegamento fisico perso (fibra o cavo)', system_update: 'aggiornamento di sistema (riavvio della rete)',
+		          other: 'altra', none: 'sconosciuta' },
 		restored: 'Connessione ripristinata',
 		restored_msg: 'Connessione ripristinata dopo %s (%s–%s). Causa: %s. Gateway raggiungibile durante il disservizio: %s.',
 		monitor_gap: 'Monitoraggio interrotto',
@@ -564,7 +567,7 @@ function build_note(lang, kind, x) {
 		break;
 	}
 	return {
-		kind, title: d[kind], message: sprintf(d[kind + '_msg'], ...a) + (kind == 'restored' && x.link && x.cause != 'link_lost' ? d.link : ''),
+		kind, title: d[kind], message: sprintf(d[kind + '_msg'], ...a) + (kind == 'restored' && x.link && x.cause != 'link_lost' && x.cause != 'system_update' ? d.link : ''),
 		tags: NOTE_TAGS[kind], priority: (kind == 'restored' && ev.duration > 600) ? 'high' : 'default',
 		data: ev ?? row ?? {}
 	};
@@ -807,26 +810,144 @@ function classify_cause(lines) {
 	return cause ?? (length(lines) ? 'other' : null);
 }
 
-// detail fields (cause + recent pppd lines) for a wan_down that just ended.
-function cause_detail(proto) {
+const MONTHS = { Jan: 0, Feb: 1, Mar: 2, Apr: 3, May: 4, Jun: 5, Jul: 6, Aug: 7, Sep: 8, Oct: 9, Nov: 10, Dec: 11 };
+
+// Seconds of a syslog time stamp ("Dec 15 14:28:31", with or without a weekday in front),
+// counted from an arbitrary origin, or null. Only differences between lines are used.
+function syslog_ts(line) {
+	let m = match(line, /([A-Z][a-z][a-z]) +([0-9]+) ([0-9][0-9]):([0-9][0-9]):([0-9][0-9])/);
+	if (!m || !(m[1] in MONTHS))
+		return null;
+	return ((MONTHS[m[1]] * 31 + +m[2]) * 24 + +m[3]) * 3600 + +m[4] * 60 + +m[5];
+}
+
+// The syslog lines a cause is read from: pppd, netifd, and the updater installing packages.
+// Filtered before the tail, so that a burst of other messages (mosquitto logs thousands of
+// lines while the network restarts) does not push the pppd lines out.
+const CAUSE_LOG_FILTER = 'pppd\\[|netifd: |updater\\[[0-9]+\\]: .*Running ';
+const CAUSE_LOG_LINES = 2000;
+const CAUSE_UPDATE_WINDOW = 180;   // s before pppd stopped in which an updater run is the cause
+const CAUSE_LINK_LEAD = 10;        // s before pppd stopped in which the WAN link going down is the cause
+const LINK_FIRST_SLACK = 2;        // s; a link_down this close to the wan_down start went down with it
+
+// { t, src, text } for each relevant line of a syslog dump, oldest first.
+function log_entries(txt) {
+	let out = [];
+	for (let line in split(txt ?? '', '\n')) {
+		let src = null, i = -1;
+		for (let k in [['pppd', 'pppd['], ['netifd', 'netifd:'], ['updater', 'updater[']]) {
+			i = index(line, k[1]);
+			if (i >= 0) {
+				src = k[0];
+				break;
+			}
+		}
+		if (src)
+			push(out, { t: syslog_ts(line), src, text: substr(line, i, 160) });
+	}
+	return out;
+}
+
+// The cause of the last pppd termination in ents, and the line that decided it.
+// pppd stopped by a signal is a local restart, refined to:
+// - 'system_update' when the updater ran a package script up to CAUSE_UPDATE_WINDOW s before
+//   (reinstalling netifd restarts the whole network);
+// - 'link_lost' when netifd saw the WAN device go down up to CAUSE_LINK_LEAD s before (then
+//   it is netifd that stops pppd).
+// devs: names of the WAN devices (the VLAN and the one under it).
+function cause_of(ents, devs) {
+	let cause = null, at = -1, evidence = null;
+	for (let i = 0; i < length(ents); i++)
+		if (ents[i].src == 'pppd')
+			for (let c in CAUSES)
+				if (match(ents[i].text, c[0])) {
+					cause = c[1];
+					at = i;
+				}
+	// a cause line followed by two new sessions (the reconnection after this outage being the
+	// last one) belongs to an older outage
+	let sessions = 0;
+	for (let i = at + 1; at >= 0 && i < length(ents); i++)
+		if (ents[i].src == 'pppd' && match(ents[i].text, /local +IP address/))
+			sessions++;
+	if (sessions >= 2) {
+		cause = null;
+		at = -1;
+	}
+	if (cause == null) {
+		let any = length(filter(ents, e => e.src == 'pppd')) > 0;
+		return { cause: any ? 'other' : null, at: -1, evidence: null };
+	}
+	if (cause == 'local_restart') {
+		let t0 = ents[at].t, upd = null, link = null;
+		for (let i = at - 1; i >= 0; i--) {
+			let e = ents[i];
+			let dt = (t0 != null && e.t != null) ? t0 - e.t : 0;
+			if (dt > CAUSE_UPDATE_WINDOW)
+				break;
+			if (dt < 0)
+				continue;
+			if (e.src == 'updater' && !upd && match(e.text, /Running (preinst|postinst|prerm|postrm) of /))
+				upd = e.text;
+			else if (e.src == 'netifd' && !link && dt <= CAUSE_LINK_LEAD && match(e.text, /link is down/)
+			         && length(filter(devs, d => d && index(e.text, "'" + d + "'") >= 0)))
+				link = e.text;
+		}
+		if (upd) {
+			cause = 'system_update';
+			evidence = upd;
+		}
+		else if (link) {
+			cause = 'link_lost';
+			evidence = link;
+		}
+	}
+	return { cause, at, evidence };
+}
+
+// detail fields (cause, the pppd lines around the termination, the line that decided the
+// cause) for a wan_down that just ended. devs: the WAN devices.
+function cause_detail(proto, devs) {
 	if (proto != 'pppoe')
 		return { cause: null };
-	let p = fs.popen('logread -l 400 2>/dev/null', 'r');
+	let p = fs.popen(sprintf('logread 2>/dev/null | grep -E %s | tail -n %d', shq(CAUSE_LOG_FILTER), CAUSE_LOG_LINES), 'r');
 	let txt = p?.read('all');
 	p?.close();
-	let lines = pppd_extract(txt);
-	let d = { cause: classify_cause(lines) };
-	if (length(lines))
-		d.log = slice(lines, max(0, length(lines) - 6));
+	return cause_from_log(log_entries(txt), devs);
+}
+
+function cause_from_log(ents, devs) {
+	let c = cause_of(ents, devs ?? []);
+	let d = { cause: c.cause };
+	let pppd = [], at = -1;
+	for (let i = 0; i < length(ents); i++)
+		if (ents[i].src == 'pppd') {
+			if (i == c.at)
+				at = length(pppd);
+			push(pppd, ents[i].text);
+		}
+	if (at >= 0)
+		d.log = slice(pppd, max(0, at - 2), at + 5);   // the termination, not the reconnection
+	else if (length(pppd))
+		d.log = slice(pppd, max(0, length(pppd) - 6));
+	if (c.evidence)
+		d.evidence = c.evidence;
 	return d;
 }
 
-// detail fields for a wan_down over [start, end]: a physical link drop in that window is the cause.
-function wan_detail(start, end) {
-	let d = cause_detail(iface.proto);
-	if (overlapping('link_down', { start, end }))
+// A link_down event ld near a wan_down that started at start makes the cause 'link_lost',
+// unless pppd was stopped locally and the link went down only afterwards (netifd restarted,
+// for example by an update, takes the link down after stopping pppd).
+function link_cause(d, ld, start) {
+	if (ld && d.cause != 'system_update' && d.cause != 'link_lost'
+	    && (d.cause != 'local_restart' || ld.start <= start + LINK_FIRST_SLACK))
 		d.cause = 'link_lost';
 	return d;
+}
+
+// detail fields for a wan_down over [start, end].
+function wan_detail(start, end) {
+	return link_cause(cause_detail(iface.proto, wan_devs), overlapping('link_down', { start, end }), start);
 }
 
 function add_seconds(field, t, n) {
@@ -931,6 +1052,8 @@ function apply_iface(r, carrier, now) {
 		track_link_events(up, uptime, ip, carrier, now);
 	if (ip)
 		last_ip = ip;
+	if (r?.device)
+		wan_devs = [r.device, phys_device(r.device)];
 	iface = { up, uptime, at: now, l3_device: r?.l3_device, device: r?.device, phys: phys_device(r?.device),
 	          proto: r?.proto ?? iface.proto, carrier, ipv4: ip ?? null, gateway: up ? find_gateway(r) : null };
 }
@@ -1195,25 +1318,49 @@ function loss_step(ls, t, loss_pct, thr, is_open, down) {
 	return 'close';
 }
 
-function loss_feed(t, sent, recv) {
-	push(loss.win, [t, sent, recv]);
+// per: { <label>: [sent, received] } of the reference targets for second t.
+function loss_feed(t, per) {
+	push(loss.win, [t, per]);
 	while (length(loss.win) && loss.win[0][0] <= t - 60)
 		shift(loss.win);
 }
 
+// Loss % of each reference target over the window: { <label>: pct }.
+function loss_by_target(win) {
+	let tot = {}, pct = {};
+	for (let w in win)
+		for (let label, v in w[1]) {
+			tot[label] ??= [0, 0];
+			tot[label][0] += v[0];
+			tot[label][1] += v[1];
+		}
+	for (let label, v in tot)
+		if (v[0] > 0)
+			pct[label] = 100.0 * (v[0] - v[1]) / v[0];
+	return pct;
+}
+
 // After a batch: open/close the 'loss' event from the last 60 s on the reference targets.
+// The line loss is that of the best reference: when only one of them loses packets the
+// problem is on its side, not on the line.
 function loss_check(t) {
-	let sent = 0, recv = 0;
-	for (let w in loss.win) {
-		sent += w[1];
-		recv += w[2];
-	}
-	let lp = sent ? 100.0 * (sent - recv) / sent : 0;
-	let act = loss_step(loss, t, lp, cfg.loss_threshold, open.loss != null, open.internet_down != null);
+	let pct = loss_by_target(loss.win);
+	let lp = null;
+	for (let label, v in pct)
+		lp = lp == null ? v : min(lp, v);
+	let act = loss_step(loss, t, lp ?? 0, cfg.loss_threshold, open.loss != null, open.internet_down != null);
+	let tmax = (prev) => {
+		let o = { ...(prev ?? {}) };
+		for (let label, v in pct)
+			o[label] = max(o[label] ?? 0, rnd(v, 10));
+		return o;
+	};
 	if (act == 'open')
-		trace_start(open_event('loss', t, { max_loss_pct: rnd(loss.max, 10), speedtest: spd.running || spd.pending != null }));
+		trace_start(open_event('loss', t, { max_loss_pct: rnd(loss.max, 10), targets: tmax(null), speedtest: spd.running || spd.pending != null }));
 	else if (open.loss) {
 		open.loss.detail.max_loss_pct = max(open.loss.detail.max_loss_pct ?? 0, rnd(loss.max, 10));
+		if (act != 'close')
+			open.loss.detail.targets = tmax(open.loss.detail.targets);
 		if (spd.running || spd.pending)
 			open.loss.detail.speedtest = true;
 		if (act == 'close')
@@ -1228,7 +1375,7 @@ function process_batch(start, list, txt) {
 	let refs = ref_labels();
 	for (let i = 0; i < PROBES; i++) {
 		let t = start + i;
-		let have_ref = false, ref_ok = false, gw = null, rs = 0, rr = 0;
+		let have_ref = false, ref_ok = false, gw = null, per = {};
 		for (let tg in list) {
 			let series = res[tg.host];
 			if (!series)
@@ -1240,10 +1387,9 @@ function process_batch(start, list, txt) {
 			if (!(tg.label in refs))
 				continue;
 			have_ref = true;
-			rs++;
+			per[tg.label] = [1, rtt != null ? 1 : 0];
 			if (rtt != null) {
 				ref_ok = true;
-				rr++;
 				if ((spd.running || spd.pending) && t >= spd.started_at && (spd.window_end == null || t <= spd.window_end)) {
 					spd.loaded_sum += rtt;
 					spd.loaded_n++;
@@ -1254,7 +1400,7 @@ function process_batch(start, list, txt) {
 			continue;
 		run_probe(t, ref_ok, gw);
 		if (!open.internet_down)
-			loss_feed(t, rs, rr);
+			loss_feed(t, per);
 	}
 	loss_check(start + PROBES - 1);
 	if (spd.pending)
@@ -1941,6 +2087,35 @@ function selftest_v02(check, mk, T) {
 	check('cause other / none', classify_cause(lines('pppd[1]: Connect: pppoe-wan <--> eth4')) == 'other' && classify_cause([]) == null);
 	check('cause not pppoe', cause_detail('dhcp').cause == null && !('log' in cause_detail('dhcp')));
 
+	// causes from the whole log: pppd, netifd, updater
+	let ents = (...l) => log_entries(join('\n', l));
+	let devs = ['eth4.835', 'eth4'];
+	check('syslog ts', syslog_ts('Dec 15 14:28:31 turris pppd[1]: x') - syslog_ts('Dec 15 14:28:29 turris x') == 2
+	      && syslog_ts('Tue Dec 15 14:28:31 2026 daemon.info pppd[1]: x') == syslog_ts('Dec 15 14:28:31 x') && syslog_ts('garbage') == null);
+	let upd = ents('Dec 15 14:28:29 turris updater[10097]: src/lib/logging.c:162 (log_subproc_open): Running postinst of netifd',
+	               'Dec 15 14:28:31 turris pppd[12319]: Terminating on signal 15',
+	               'Dec 15 14:28:31 turris pppd[12319]: Connection terminated.',
+	               "Dec 15 14:28:32 turris netifd: VLAN 'eth4.835' link is down",
+	               'Dec 15 14:29:20 turris pppd[13001]: Connect: pppoe-wan <--> eth4.835');
+	let cu = cause_from_log(upd, devs);
+	check('cause system update', cu.cause == 'system_update' && index(cu.evidence, 'postinst of netifd') > 0
+	      && cu.log[0] == 'pppd[12319]: Terminating on signal 15' && length(cu.log) == 3);
+	check('cause update too old', cause_from_log(ents('Dec 15 14:20:00 turris updater[1]: x: Running postinst of netifd',
+	                                                  'Dec 15 14:28:31 turris pppd[1]: Terminating on signal 15'), devs).cause == 'local_restart');
+	check('cause of an older outage ignored', cause_from_log(ents('Dec 15 10:00:00 turris pppd[1]: Modem hangup',
+	                                                             'Dec 15 10:00:30 turris pppd[2]: local  IP address 1.2.3.4',
+	                                                             'Dec 15 14:28:31 turris pppd[2]: Connection terminated.',
+	                                                             'Dec 15 14:29:30 turris pppd[3]: local  IP address 1.2.3.5'), devs).cause == 'other'
+	      && cause_from_log(ents('Dec 15 14:28:31 turris pppd[1]: Modem hangup',
+	                             'Dec 15 14:29:30 turris pppd[2]: local  IP address 1.2.3.5'), devs).cause == 'peer_hangup');
+	check('cause link down before signal', cause_from_log(ents("Dec 15 14:28:30 turris netifd: Network device 'eth4' link is down",
+	                                                           'Dec 15 14:28:31 turris pppd[1]: Terminating on signal 15'), devs).cause == 'link_lost');
+	check('cause other device down', cause_from_log(ents("Dec 15 14:28:30 turris netifd: Network device 'eth2' link is down",
+	                                                     'Dec 15 14:28:31 turris pppd[1]: Terminating on signal 15'), devs).cause == 'local_restart');
+	check('cause log kept around termination', length(cause_from_log(ents(...map([1, 2, 3, 4, 5, 6, 7, 8], i => sprintf('Dec 15 14:28:%02d turris pppd[1]: Connect: x%d', i, i)),
+	                                                                     'Dec 15 14:28:31 turris pppd[1]: Modem hangup',
+	                                                                     ...map([1, 2, 3, 4, 5, 6, 7, 8], i => sprintf('Dec 15 14:29:%02d turris pppd[2]: Connect: y%d', i, i))), devs).log) == 7);
+
 	// traceroute parsing
 	let hops = parse_trace('traceroute to 1.1.1.1 (1.1.1.1), 12 hops max, 38 byte packets\n 1  217.61.32.1  2.794 ms\n 2  10.1.1.1  3.5 ms\n 3  *\n 4  1.1.1.1  9.1 ms\n');
 	check('trace hops', length(hops) == 4 && hops[0].hop == 1 && hops[0].ip == '217.61.32.1' && hops[0].rtt == 2.794
@@ -1960,10 +2135,12 @@ function selftest_v02(check, mk, T) {
 	check('loss ignored during outage', loss_step(ls, 210, 100, 5, false, true) == null);
 	loss.win = [];
 	for (let i = 0; i < 70; i++)
-		loss_feed(i, 2, 1);
+		loss_feed(i, { a: [1, 1], b: [1, 0] });
 	check('loss window keeps 60 s', length(loss.win) == 60);
+	let lbt = loss_by_target(loss.win);
+	check('loss per target', lbt.a == 0 && lbt.b == 100);
 
-	// loss event through the batch processor: one reference answers, the other never does
+	// loss events through the batch processor
 	cfg.targets = ['1.1.1.1', '8.8.8.8'];
 	minutes = {};
 	open = {};
@@ -1971,12 +2148,20 @@ function selftest_v02(check, mk, T) {
 	let L = [{ label: '1.1.1.1', host: '1.1.1.1' }, { label: '8.8.8.8', host: '8.8.8.8' }];
 	let good = '1.1.1.1 : 5 5 5 5 5 5 5 5 5 5\n8.8.8.8 : 6 6 6 6 6 6 6 6 6 6\n';
 	let half = '1.1.1.1 : 5 5 5 5 5 5 5 5 5 5\n8.8.8.8 : - - - - - - - - - -\n';
+	let both = '1.1.1.1 : 5 - 5 - 5 - 5 - 5 5\n8.8.8.8 : - 6 - 6 - 6 - 6 - 6\n';
 	let nev = length(events.rows);
+	// one reference answers, the other never does: that target's problem, not the line's
 	process_batch(T, L, half);
-	check('loss event opens', open.loss != null && !open.internet_down && open.loss.detail.max_loss_pct == 50);
-	for (let i = 1; i <= 14; i++)
+	check('loss on one target only: no event', !open.loss && !open.internet_down && length(events.rows) == nev);
+	loss = { win: [], low_since: null, max: 0, end: null };
+	// both references lose packets (never at the same time, so it is no outage)
+	process_batch(T + 10, L, both);
+	check('loss on every target opens', open.loss != null && !open.internet_down && open.loss.detail.max_loss_pct == 40
+	      && open.loss.detail.targets['1.1.1.1'] == 40 && open.loss.detail.targets['8.8.8.8'] == 50);
+	for (let i = 2; i <= 15; i++)
 		process_batch(T + i * 10, L, good);
-	check('loss event closes', !open.loss && length(events.rows) == nev + 1 && events.rows[nev].type == 'loss' && events.rows[nev].duration >= 60);
+	check('loss event closes', !open.loss && length(events.rows) == nev + 1 && events.rows[nev].type == 'loss' && events.rows[nev].duration >= 60
+	      && events.rows[nev].detail.targets['8.8.8.8'] == 50);
 	let ok_hist = true;
 	for (let k, m in minutes)
 		for (let label, p in m.p) {
@@ -1998,6 +2183,8 @@ function selftest_v02(check, mk, T) {
 	      && index(it.message, 'sì') > 0 && index(it.message, 'collegamento fisico') > 0 && it.priority == 'default');
 	let ln = build_note('en', 'restored', { ev, cause: 'link_lost', link: true });
 	check('note link lost', index(ln.message, 'Cause: physical link lost') > 0 && index(ln.message, 'as well') < 0);
+	let su = build_note('it', 'restored', { ev, cause: 'system_update', link: true });
+	check('note system update', index(su.message, 'Causa: aggiornamento di sistema (riavvio della rete)') > 0 && index(su.message, 'collegamento fisico') < 0);
 	check('note fallback language', build_note('xx', 'test', {}).title == 'Test notification');
 	check('note gap/loss', index(build_note('en', 'monitor_gap', { ev: { start: T, end: T + 3600, duration: 3600 } }).message, '(1 h 0 min)') > 0
 	      && index(build_note('it', 'loss', { ev: { start: T, end: T + 90, duration: 90, detail: { max_loss_pct: 12.5 } } }).message, 'fino al 12.5%') > 0);
@@ -2147,6 +2334,13 @@ function selftest() {
 	apply_iface(up(13, '5.6.7.8'), true, T + 40);
 	check('link_down closes', !open.link_down && events.rows[3].type == 'link_down');
 	check('cause link lost', wan_detail(T + 20, T + 30).cause == 'link_lost' && wan_detail(T + 200, T + 210).cause != 'link_lost');
+	check('cause local restart, link down after', link_cause({ cause: 'local_restart' }, { start: T + 5 }, T).cause == 'local_restart');
+	check('cause link down with the restart', link_cause({ cause: 'local_restart' }, { start: T + 1 }, T).cause == 'link_lost'
+	      && link_cause({ cause: 'local_restart' }, { start: T - 3 }, T).cause == 'link_lost');
+	check('cause link down, other causes', link_cause({ cause: 'peer_hangup' }, { start: T + 30 }, T).cause == 'link_lost'
+	      && link_cause({ cause: null }, { start: T + 30 }, T).cause == 'link_lost'
+	      && link_cause({ cause: 'system_update' }, { start: T }, T).cause == 'system_update'
+	      && link_cause({ cause: 'local_restart' }, null, T).cause == 'local_restart');
 
 	run = { n: 0, times: [], gw: null };
 	run_probe(T, true, true);
