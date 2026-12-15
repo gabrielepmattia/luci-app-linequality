@@ -340,8 +340,9 @@ h:    { "<label>": [c0..c17] }     // RTT histogram per target
   Emit it whenever the value changes between polls and both values are non-null, including
   inside a `wan_down`. The `old_ip`/`new_ip` detail on `wan_down` stays.
 - `wan_down.detail.cause`: one of `peer_hangup`, `peer_terminated`, `echo_timeout`,
-  `local_restart`, `auth_failed`, `no_pado`, `link_lost`, `other`. It is `null` when the
-  protocol is not PPPoE or no pppd line was found (`link_lost` excepted, see 0.2.2).
+  `local_restart`, `auth_failed`, `no_pado`, `link_lost`, `system_update`, `other`. It is
+  `null` when the protocol is not PPPoE or no pppd line was found (`link_lost` excepted, see
+  0.2.2). How the log is read changed in 0.2.3: see there.
   - Compute it when the event closes, and for the fast-reconnect case when it is recorded.
     Read `logread -l 400` synchronously with `fs.popen` (rare, so blocking is fine) and keep
     the lines containing `pppd[`.
@@ -354,7 +355,8 @@ h:    { "<label>": [c0..c17] }     // RTT histogram per target
   - Close it when the 60-s loss has been ≤ `loss_threshold` for 60 s (or when an
     `internet_down` opens, so the two never overlap).
   - `detail: { max_loss_pct, speedtest: bool }`, where `speedtest` says whether a test ran
-    during the event.
+    during the event. Since 0.2.3 the loss is per target and the event needs all of them:
+    see there.
 - **Traceroute**: when an `internet_down` or `loss` event opens, start a traceroute to the
   first reference target. Use `traceroute6` for an IPv6 target, with
   `-n -q 1 -w 1 -m 12`, asynchronously with output to a file. At most one trace per 10 min.
@@ -491,3 +493,39 @@ Fixes found on the first week of data from a Turris Omnia NG (TurrisOS 9.1.4).
   Omnia NG a 51 s `eth4: PHY Link is down` was recorded as `other` because pppd logged no
   matching line. The `restored` notification drops the "physical link was down as well"
   sentence when the cause already says so. LuCI shows it as "Physical link lost".
+
+## Changes in 0.2.3
+
+Prompted by a 49 s outage on the Omnia NG recorded as `link_lost`: the Turris updater
+installed a new `netifd`, whose postinst restarted the whole network. pppd was stopped by
+signal 15 one second before the WAN device went down, and the `link_down` that followed made
+0.2.2 report a fiber/cable problem. The stored `detail.log` did not help: it held the last six
+pppd lines, i.e. the reconnection.
+
+- **What is read.** `logread | grep -E 'pppd\[|netifd: |updater\[[0-9]+\]: .*Running ' | tail
+  -n 2000` instead of `logread -l 400`: during a network restart other daemons (mosquitto on
+  Turris) log thousands of lines and pushed the pppd ones out. The filter keeps it cheap
+  (≈ 0.15 s on the Omnia NG, once per outage).
+- **Cause line.** Still the last pppd line matching a cause, but a line followed by two new
+  sessions (`local  IP address`) belongs to an older outage and is ignored (cause `other`).
+- **`local_restart` is refined** by looking back from that line, using the syslog time stamps:
+  - `system_update`: the updater ran a package script (`Running postinst of …`, also preinst,
+    prerm, postrm) up to 180 s before;
+  - `link_lost`: netifd logged `'<dev>' link is down` for the WAN device (the VLAN or the
+    device under it, as last seen by the poll) up to 10 s before: netifd stops pppd when the
+    carrier goes.
+  The matched line is stored as `detail.evidence`.
+- **`link_down` overlap.** It still makes the cause `link_lost`, except when the cause is
+  already `system_update`, or `local_restart` and the link went down more than 2 s after the
+  `wan_down` started (then the restart took the link down, not the other way round).
+- **`detail.log`** holds the pppd lines around the cause line (2 before, the line, 4 after),
+  so the termination is kept rather than the reconnection; the last 6 lines when there is no
+  cause line.
+- **Loss per target.** The 60-s window keeps sent/received per reference target. The line
+  loss is the lowest loss among them, so the event opens only when every reference loses
+  packets: on the Omnia NG every December `loss` event came from 8.8.8.8 alone (9-11 %) while
+  1.1.1.1 and the gateway were at 0 %. `detail.targets` holds the peak loss of each target
+  while the event was open; `max_loss_pct` is the peak line loss.
+- **LuCI.** Cause label "System update"; the loss detail lists the loss per target; the PPP
+  log block shows `detail.evidence` above the pppd lines. The `restored` notification omits
+  the "physical link was down as well" sentence for `system_update` too.

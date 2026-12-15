@@ -159,6 +159,7 @@ function causeLabel(c) {
 	case 'auth_failed': return _('Authentication failed');
 	case 'no_pado': return _('No answer from the provider (PADO)');
 	case 'link_lost': return _('Physical link lost');
+	case 'system_update': return _('System update');
 	case 'other': return _('Other');
 	}
 

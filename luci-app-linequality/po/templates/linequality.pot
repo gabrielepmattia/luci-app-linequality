@@ -51,6 +51,11 @@ msgid "Physical link lost"
 msgstr ""
 
 #: view/linequality/overview.js:384
+#: view/linequality/report.js:162
+msgid "System update"
+msgstr ""
+
+#: view/linequality/overview.js:384
 msgid "Other"
 msgstr ""
 

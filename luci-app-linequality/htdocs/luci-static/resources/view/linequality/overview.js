@@ -381,6 +381,7 @@ function causeLabel(c) {
 	case 'auth_failed': return _('Authentication failed');
 	case 'no_pado': return _('No answer from the provider (PADO)');
 	case 'link_lost': return _('Physical link lost');
+	case 'system_update': return _('System update');
 	case 'other': return _('Other');
 	}
 
@@ -1301,6 +1302,11 @@ return view.extend({
 			if (isnum(d.max_loss_pct))
 				out.push(_('peak loss %s').format(fmtPct(d.max_loss_pct, 1)));
 
+			if (d.targets && typeof d.targets == 'object')
+				out.push(Object.keys(d.targets).map(function(k) {
+					return k + ' ' + (isnum(d.targets[k]) ? fmtPct(d.targets[k], 1) : '–');
+				}).join(' · '));
+
 			if (d.speedtest)
 				out.push(_('speed test ran meanwhile'));
 		}
@@ -1325,10 +1331,10 @@ return view.extend({
 				}).join('\n'))
 			]));
 
-		if (Array.isArray(d.log) && d.log.length)
+		if ((Array.isArray(d.log) && d.log.length) || d.evidence)
 			out.push(E('details', {}, [
 				E('summary', {}, _('PPP log')),
-				E('pre', {}, d.log.join('\n'))
+				E('pre', {}, (d.evidence ? [ d.evidence, '…' ] : []).concat(d.log || []).join('\n'))
 			]));
 
 		return out;
