@@ -761,10 +761,12 @@ function trace_done(code) {
 	}
 }
 
-// Trace the path to the first reference target for a new event (at most one per TRACE_GAP).
-function trace_start(ev) {
+// Trace the path for a new event (at most one per TRACE_GAP): to the target given by label,
+// else to the first reference target. The traced target is stored as detail.trace_target.
+function trace_start(ev, label) {
 	let now = time();
-	let host = targets[ref_labels()[0]]?.host;
+	label ??= ref_labels()[0];
+	let host = targets[label]?.host;
 	if (trace.proc || !host || now - trace.last_at < TRACE_GAP)
 		return;
 	let out = sprintf('/tmp/%s-trace.out', args.ubus_name);
@@ -776,6 +778,7 @@ function trace_start(ev) {
 	trace.last_at = now;
 	trace.out = out;
 	trace.ev = ev;
+	ev.detail.trace_target = label;
 	trace.closing = false;
 	trace.watchdog = uloop.timer(TRACE_MAX * 1000, guard(() => kill_proc(trace.proc), 'trace'));
 }
@@ -1340,6 +1343,15 @@ function loss_by_target(win) {
 	return pct;
 }
 
+// The label with the highest loss in pct ({ <label>: pct }), or null.
+function worst_target(pct) {
+	let worst = null;
+	for (let label, v in pct)
+		if (worst == null || v > pct[worst])
+			worst = label;
+	return worst;
+}
+
 // After a batch: open/close the 'loss' event from the last 60 s on the reference targets.
 // The line loss is that of the best reference: when only one of them loses packets the
 // problem is on its side, not on the line.
@@ -1356,7 +1368,8 @@ function loss_check(t) {
 		return o;
 	};
 	if (act == 'open')
-		trace_start(open_event('loss', t, { max_loss_pct: rnd(loss.max, 10), targets: tmax(null), speedtest: spd.running || spd.pending != null }));
+		trace_start(open_event('loss', t, { max_loss_pct: rnd(loss.max, 10), targets: tmax(null), speedtest: spd.running || spd.pending != null }),
+		            worst_target(pct));
 	else if (open.loss) {
 		open.loss.detail.max_loss_pct = max(open.loss.detail.max_loss_pct ?? 0, rnd(loss.max, 10));
 		if (act != 'close')
@@ -2139,6 +2152,7 @@ function selftest_v02(check, mk, T) {
 	check('loss window keeps 60 s', length(loss.win) == 60);
 	let lbt = loss_by_target(loss.win);
 	check('loss per target', lbt.a == 0 && lbt.b == 100);
+	check('worst target', worst_target({ a: 10, b: 40, c: 5 }) == 'b' && worst_target(lbt) == 'b' && worst_target({}) == null);
 
 	// loss events through the batch processor
 	cfg.targets = ['1.1.1.1', '8.8.8.8'];
