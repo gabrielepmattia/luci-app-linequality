@@ -358,7 +358,7 @@ h:    { "<label>": [c0..c17] }     // RTT histogram per target
     during the event. Since 0.2.3 the loss is per target and the event needs all of them:
     see there.
 - **Traceroute**: when an `internet_down` or `loss` event opens, start a traceroute to the
-  first reference target. Use `traceroute6` for an IPv6 target, with
+  first reference target (since 0.2.3, for `loss`, to the target losing the most). Use `traceroute6` for an IPv6 target, with
   `-n -q 1 -w 1 -m 12`, asynchronously with output to a file. At most one trace per 10 min.
   Parse the hops into `detail.trace = [{ hop, ip|null, rtt|null }]`. If the event closes while
   its trace is still running, delay appending it to `events.jsonl` until the trace ends
@@ -526,6 +526,9 @@ pppd lines, i.e. the reconnection.
   packets: on the Omnia NG every December `loss` event came from 8.8.8.8 alone (9-11 %) while
   1.1.1.1 and the gateway were at 0 %. `detail.targets` holds the peak loss of each target
   while the event was open; `max_loss_pct` is the peak line loss.
-- **LuCI.** Cause label "System update"; the loss detail lists the loss per target; the PPP
+- **Traceroute of a `loss` event** goes to the reference target with the highest loss in the
+  window, not always to the first one; every trace stores its target as
+  `detail.trace_target`.
+- **LuCI.** Cause label "System update"; the traceroute summary names its target; the loss detail lists the loss per target; the PPP
   log block shows `detail.evidence` above the pppd lines. The `restored` notification omits
   the "physical link was down as well" sentence for `system_update` too.

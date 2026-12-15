@@ -1325,7 +1325,7 @@ return view.extend({
 
 		if (Array.isArray(d.trace) && d.trace.length)
 			out.push(E('details', {}, [
-				E('summary', {}, _('Traceroute (%d hops)').format(d.trace.length)),
+				E('summary', {}, _('Traceroute (%d hops)').format(d.trace.length) + (d.trace_target ? ' → ' + d.trace_target : '')),
 				E('pre', {}, d.trace.map(function(h) {
 					return String(h.hop).padStart(2, ' ') + '  ' + (h.ip || '*') + (isnum(h.rtt) ? '  ' + fmtMs(h.rtt) : '');
 				}).join('\n'))
